@@ -1,0 +1,225 @@
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+from catboost import CatBoostClassifier
+
+
+class YourModel:
+    def __init__(self):
+        self.model = CatBoostClassifier(
+            iterations=800,
+            learning_rate=0.025,
+            depth=6,
+            l2_leaf_reg=8,
+            loss_function="Logloss",
+            verbose=False,
+            random_seed=42,
+            thread_count=4
+        )
+
+    def generate_negatives(self, data, count):
+        nodes = data["nodes"]
+        edges = data["edges"]
+        pairs = data["pairs"]
+
+        ids = nodes.index.to_numpy()
+        n = len(ids)
+
+        rng = np.random.default_rng(42)
+
+        edge_p = nodes.index.get_indexer(edges["predator"])
+        edge_q = nodes.index.get_indexer(edges["prey"])
+
+        pair_p = nodes.index.get_indexer(pairs["predator"])
+        pair_q = nodes.index.get_indexer(pairs["prey"])
+
+        blocked = set(edge_p * n + edge_q)
+        blocked.update(pair_p * n + pair_q)
+
+        negatives = set()
+
+        while len(negatives) < count:
+            remaining = count - len(negatives)
+
+            candidates = rng.integers(
+                0, n,
+                size=(max(remaining * 3, 1000), 2)
+            )
+
+            for predator, prey in candidates:
+                if predator == prey:
+                    continue
+
+                key = int(predator * n + prey)
+
+                if key not in blocked and key not in negatives:
+                    negatives.add(key)
+
+                    if len(negatives) == count:
+                        break
+
+        keys = np.fromiter(negatives, dtype=np.int64)
+
+        return pd.DataFrame({
+            "predator": ids[keys // n],
+            "prey": ids[keys % n]
+        })
+
+    def make_features(self, data, pairs):
+        nodes = data["nodes"]
+        edges = data["edges"]
+
+        predator_idx = nodes.index.get_indexer(pairs["predator"])
+        prey_idx = nodes.index.get_indexer(pairs["prey"])
+
+        if np.any(predator_idx < 0) or np.any(prey_idx < 0):
+            raise ValueError("Unknown species")
+
+        X = nodes.to_numpy(dtype=np.float32)
+
+        predator = X[predator_idx]
+        prey = X[prey_idx]
+
+        features = [
+            predator,
+            prey,
+            np.abs(predator - prey),
+            predator * prey,
+            predator[:, :10] - prey[:, :10]
+        ]
+
+        # Build directed adjacency matrix:
+        # A[p, q] = 1 when predator p eats prey q.
+
+        n = len(nodes)
+
+        edge_p = nodes.index.get_indexer(edges["predator"])
+        edge_q = nodes.index.get_indexer(edges["prey"])
+
+        A = sp.csr_matrix(
+            (np.ones(len(edges), dtype=np.float32), (edge_p, edge_q)),
+            shape=(n, n)
+        )
+
+        AT = A.T.tocsr()
+
+        out_degree = np.asarray(A.sum(axis=1)).ravel()
+        in_degree = np.asarray(AT.sum(axis=1)).ravel()
+
+        # Existing graph features.
+
+        common_out = A @ AT
+        common_in = AT @ A
+
+        forward_paths = A @ A
+        backward_paths = AT @ AT
+
+        graph_features = [
+            np.log1p(out_degree[predator_idx]),
+            np.log1p(in_degree[predator_idx]),
+            np.log1p(out_degree[prey_idx]),
+            np.log1p(in_degree[prey_idx]),
+
+            np.asarray(common_out[predator_idx, prey_idx]).ravel(),
+            np.asarray(common_in[predator_idx, prey_idx]).ravel(),
+            np.asarray(forward_paths[predator_idx, prey_idx]).ravel(),
+            np.asarray(backward_paths[predator_idx, prey_idx]).ravel()
+        ]
+
+        # Normalized common-neighbour features.
+
+        for matrix in [common_out, common_in]:
+            degree = np.asarray(matrix.diagonal()).ravel()
+
+            denominator = (
+                np.sqrt(
+                    degree[predator_idx] * degree[prey_idx]
+                ) + 1e-8
+            )
+
+            graph_features.append(
+                np.asarray(matrix[predator_idx, prey_idx]).ravel()
+                / denominator
+            )
+
+        # NEW: Similar-predator evidence.
+
+        # First, calculate cosine similarity between predator diets.
+        # Two predators are similar if they eat many of the same species.
+
+        inv_sqrt_degree = 1.0 / np.sqrt(out_degree + 1e-8)
+
+        D = sp.diags(inv_sqrt_degree)
+
+        similarity = D @ common_out @ D
+
+        # A predator should not count as its own similar predator.
+        similarity.setdiag(0)
+        similarity.eliminate_zeros()
+
+        # For each predator, calculate the total similarity weight
+        # of all other predators.
+
+        similarity_sum = np.asarray(
+            similarity.sum(axis=1)
+        ).ravel()
+
+        # Each entry (p, q) measures how much similar predators
+        # collectively support the relationship p -> q.
+
+        similar_predator_evidence = similarity @ A
+
+        evidence = np.asarray(
+            similar_predator_evidence[predator_idx, prey_idx]
+        ).ravel()
+
+        total_similarity = similarity_sum[predator_idx]
+
+        # Fraction of similarity-weighted predators that eat q.
+
+        similar_predator_fraction = (
+            evidence / (total_similarity + 1e-8)
+        )
+
+        graph_features.extend([
+            evidence,
+            similar_predator_fraction
+        ])
+
+        features.extend([
+            np.asarray(f).reshape(-1, 1).astype(np.float32)
+            for f in graph_features
+        ])
+
+        return np.concatenate(features, axis=1).astype(np.float32)
+
+    def fit(self, train):
+        positive = train["pairs"][["predator", "prey"]].copy()
+
+        negative = self.generate_negatives(
+            train,
+            count=len(positive) * 15
+        )
+
+        positive["label"] = 1
+        negative["label"] = 0
+
+        training_pairs = pd.concat(
+            [positive, negative],
+            ignore_index=True
+        )
+
+        X_train = self.make_features(train, training_pairs)
+
+        y_train = training_pairs["label"].to_numpy()
+
+        self.model.fit(X_train, y_train)
+
+        return self
+
+    def predict(self, data):
+        X = self.make_features(data, data["pairs"])
+
+        return self.model.predict_proba(X)[:, 1]
