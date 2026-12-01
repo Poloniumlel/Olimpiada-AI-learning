@@ -1,10 +1,4 @@
-
-import numpy as np
-import pandas as pd
-import scipy.sparse as sp
-
 from catboost import CatBoostClassifier
-
 
 class YourModel:
     def __init__(self):
@@ -90,16 +84,16 @@ class YourModel:
             predator[:, :10] - prey[:, :10]
         ]
 
-        # Build directed adjacency matrix:
-        # A[p, q] = 1 when predator p eats prey q.
-
         n = len(nodes)
 
         edge_p = nodes.index.get_indexer(edges["predator"])
         edge_q = nodes.index.get_indexer(edges["prey"])
 
         A = sp.csr_matrix(
-            (np.ones(len(edges), dtype=np.float32), (edge_p, edge_q)),
+            (
+                np.ones(len(edges), dtype=np.float32),
+                (edge_p, edge_q)
+            ),
             shape=(n, n)
         )
 
@@ -107,8 +101,6 @@ class YourModel:
 
         out_degree = np.asarray(A.sum(axis=1)).ravel()
         in_degree = np.asarray(AT.sum(axis=1)).ravel()
-
-        # Existing graph features.
 
         common_out = A @ AT
         common_in = AT @ A
@@ -122,10 +114,21 @@ class YourModel:
             np.log1p(out_degree[prey_idx]),
             np.log1p(in_degree[prey_idx]),
 
-            np.asarray(common_out[predator_idx, prey_idx]).ravel(),
-            np.asarray(common_in[predator_idx, prey_idx]).ravel(),
-            np.asarray(forward_paths[predator_idx, prey_idx]).ravel(),
-            np.asarray(backward_paths[predator_idx, prey_idx]).ravel()
+            np.asarray(
+                common_out[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                common_in[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                forward_paths[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                backward_paths[predator_idx, prey_idx]
+            ).ravel()
         ]
 
         # Normalized common-neighbour features.
@@ -140,20 +143,21 @@ class YourModel:
             )
 
             graph_features.append(
-                np.asarray(matrix[predator_idx, prey_idx]).ravel()
-                / denominator
+                np.asarray(
+                    matrix[predator_idx, prey_idx]
+                ).ravel() / denominator
             )
 
-        # Similar-predator evidence.
-        # Predators with similar diets may eat similar prey.
+        # Direct similar-predator evidence.
 
-        inv_sqrt_out_degree = 1.0 / np.sqrt(out_degree + 1e-8)
+        inv_sqrt_out_degree = 1.0 / np.sqrt(
+            out_degree + 1e-8
+        )
 
         D_out = sp.diags(inv_sqrt_out_degree)
 
         predator_similarity = D_out @ common_out @ D_out
 
-        # Best exponent found experimentally: 1.5
         predator_similarity = predator_similarity.multiply(
             predator_similarity.sqrt()
         )
@@ -171,10 +175,9 @@ class YourModel:
             similar_predator_matrix[predator_idx, prey_idx]
         ).ravel()
 
-        total_predator_similarity = predator_similarity_sum[predator_idx]
-
         predator_fraction = (
-            predator_evidence / (total_predator_similarity + 1e-8)
+            predator_evidence /
+            (predator_similarity_sum[predator_idx] + 1e-8)
         )
 
         graph_features.extend([
@@ -182,16 +185,16 @@ class YourModel:
             predator_fraction
         ])
 
-        # Similar-prey evidence.
-        # Prey eaten by similar predators may be ecologically similar.
+        # Direct similar-prey evidence.
 
-        inv_sqrt_in_degree = 1.0 / np.sqrt(in_degree + 1e-8)
+        inv_sqrt_in_degree = 1.0 / np.sqrt(
+            in_degree + 1e-8
+        )
 
         D_in = sp.diags(inv_sqrt_in_degree)
 
         prey_similarity = D_in @ common_in @ D_in
 
-        # Same exponent: 1.5
         prey_similarity = prey_similarity.multiply(
             prey_similarity.sqrt()
         )
@@ -209,10 +212,9 @@ class YourModel:
             similar_prey_matrix[predator_idx, prey_idx]
         ).ravel()
 
-        total_prey_similarity = prey_similarity_sum[prey_idx]
-
         prey_fraction = (
-            prey_evidence / (total_prey_similarity + 1e-8)
+            prey_evidence /
+            (prey_similarity_sum[prey_idx] + 1e-8)
         )
 
         graph_features.extend([
@@ -220,12 +222,68 @@ class YourModel:
             prey_fraction
         ])
 
+        # Two-hop similar-predator evidence.
+
+        two_hop = A @ A
+
+        two_hop.setdiag(0)
+        two_hop.eliminate_zeros()
+        two_hop.data[:] = 1.0
+
+        two_hop_transpose = two_hop.T.tocsr()
+
+        two_hop_out_degree = np.asarray(
+            two_hop.sum(axis=1)
+        ).ravel()
+
+        inv_sqrt_two_hop = 1.0 / np.sqrt(
+            two_hop_out_degree + 1e-8
+        )
+
+        D_two_hop = sp.diags(inv_sqrt_two_hop)
+
+        two_hop_common = two_hop @ two_hop_transpose
+
+        two_hop_similarity = (
+            D_two_hop @ two_hop_common @ D_two_hop
+        )
+
+        two_hop_similarity = two_hop_similarity.multiply(
+            two_hop_similarity.sqrt()
+        )
+
+        two_hop_similarity.setdiag(0)
+        two_hop_similarity.eliminate_zeros()
+
+        two_hop_similarity_sum = np.asarray(
+            two_hop_similarity.sum(axis=1)
+        ).ravel()
+
+        two_hop_evidence_matrix = two_hop_similarity @ A
+
+        two_hop_evidence = np.asarray(
+            two_hop_evidence_matrix[predator_idx, prey_idx]
+        ).ravel()
+
+        two_hop_fraction = (
+            two_hop_evidence /
+            (two_hop_similarity_sum[predator_idx] + 1e-8)
+        )
+
+        graph_features.extend([
+            two_hop_evidence,
+            two_hop_fraction
+        ])
+
         features.extend([
-            np.asarray(f).reshape(-1, 1).astype(np.float32)
+            np.asarray(f).reshape(-1, 1)
             for f in graph_features
         ])
 
-        return np.concatenate(features, axis=1).astype(np.float32)
+        return np.concatenate(
+            features,
+            axis=1
+        ).astype(np.float32)
 
     def fit(self, train):
         positive = train["pairs"][["predator", "prey"]].copy()
@@ -244,7 +302,6 @@ class YourModel:
         )
 
         X_train = self.make_features(train, training_pairs)
-
         y_train = training_pairs["label"].to_numpy()
 
         self.model.fit(X_train, y_train)
