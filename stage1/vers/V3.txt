@@ -154,6 +154,9 @@ class YourModel:
         D = sp.diags(inv_sqrt_degree)
 
         similarity = D @ common_out @ D
+        similarity = similarity.multiply(
+            similarity.sqrt()
+        )
 
         # A predator should not count as its own similar predator.
         similarity.setdiag(0)
