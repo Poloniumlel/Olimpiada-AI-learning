@@ -1,0 +1,564 @@
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+from catboost import CatBoostClassifier
+
+
+class YourModel:
+
+    def __init__(self):
+        self.model = CatBoostClassifier(
+            iterations=800,
+            learning_rate=0.025,
+            depth=6,
+            l2_leaf_reg=8,
+            loss_function="Logloss",
+            verbose=False,
+            random_seed=42,
+            thread_count=4
+        )
+
+    def generate_negatives(self, data, count, known_data=None):
+
+        nodes = data["nodes"]
+
+        if known_data is None:
+            known_data = data
+
+        edges = known_data["edges"]
+        pairs = known_data["pairs"]
+
+        ids = nodes.index.to_numpy()
+        n = len(ids)
+
+        rng = np.random.default_rng(42)
+
+        edge_p = nodes.index.get_indexer(edges["predator"])
+        edge_q = nodes.index.get_indexer(edges["prey"])
+
+        pair_p = nodes.index.get_indexer(pairs["predator"])
+        pair_q = nodes.index.get_indexer(pairs["prey"])
+
+        blocked = set(edge_p * n + edge_q)
+        blocked.update(pair_p * n + pair_q)
+
+        hard_count = count // 5
+        random_count = count - hard_count
+
+        random_negatives = set()
+
+        # Generate ordinary random negatives.
+        while len(random_negatives) < random_count:
+
+            remaining = random_count - len(random_negatives)
+
+            candidates = rng.integers(
+                0, n,
+                size=(max(remaining * 3, 1000), 2)
+            )
+
+            for predator, prey in candidates:
+
+                if predator == prey:
+                    continue
+
+                key = int(predator * n + prey)
+
+                if key not in blocked and key not in random_negatives:
+                    random_negatives.add(key)
+
+                    if len(random_negatives) == random_count:
+                        break
+
+        # Generate a larger pool of potential hard negatives.
+        candidate_count = max(hard_count * 8, 10000)
+
+        hard_candidates = set()
+
+        while len(hard_candidates) < candidate_count:
+
+            remaining = candidate_count - len(hard_candidates)
+
+            candidates = rng.integers(
+                0, n,
+                size=(max(remaining * 3, 1000), 2)
+            )
+
+            for predator, prey in candidates:
+
+                if predator == prey:
+                    continue
+
+                key = int(predator * n + prey)
+
+                if (
+                    key not in blocked
+                    and key not in random_negatives
+                    and key not in hard_candidates
+                ):
+                    hard_candidates.add(key)
+
+                    if len(hard_candidates) == candidate_count:
+                        break
+
+        # Convert candidates into pairs.
+        candidate_keys = np.fromiter(
+            hard_candidates,
+            dtype=np.int64
+        )
+
+        candidate_pairs = pd.DataFrame({
+            "predator": ids[candidate_keys // n],
+            "prey": ids[candidate_keys % n]
+        })
+
+        # Calculate graph features using the current graph view.
+        candidate_features = self.make_features(
+            data,
+            candidate_pairs
+        )
+
+        # Original six graph features:
+        # 108: similar-predator evidence
+        # 109: similar-predator fraction
+        # 110: similar-prey evidence
+        # 111: similar-prey fraction
+        # 112: two-hop predator evidence
+        # 113: two-hop predator fraction
+
+        graph_scores = candidate_features[:, 108:114]
+
+        # Rank each feature independently.
+        ranks = np.column_stack([
+            pd.Series(
+                np.log1p(np.maximum(graph_scores[:, i], 0))
+            ).rank(pct=True).to_numpy()
+            for i in range(graph_scores.shape[1])
+        ])
+
+        difficulty = ranks.mean(axis=1)
+
+        # Select candidates with the strongest graph evidence.
+        selected_indices = np.argpartition(
+            difficulty,
+            -hard_count
+        )[-hard_count:]
+
+        hard_keys = candidate_keys[selected_indices]
+
+        all_keys = np.concatenate([
+            np.fromiter(random_negatives, dtype=np.int64),
+            hard_keys
+        ])
+
+        return pd.DataFrame({
+            "predator": ids[all_keys // n],
+            "prey": ids[all_keys % n]
+        })
+
+    def make_features(self, data, pairs):
+
+        nodes = data["nodes"]
+        edges = data["edges"]
+
+        predator_idx = nodes.index.get_indexer(pairs["predator"])
+        prey_idx = nodes.index.get_indexer(pairs["prey"])
+
+        if np.any(predator_idx < 0) or np.any(prey_idx < 0):
+            raise ValueError("Unknown species")
+
+        X = nodes.to_numpy(dtype=np.float32)
+
+        predator = X[predator_idx]
+        prey = X[prey_idx]
+
+        features = [
+            predator,
+            prey,
+            np.abs(predator - prey),
+            predator * prey,
+            predator[:, :10] - prey[:, :10]
+        ]
+
+        n = len(nodes)
+
+        edge_p = nodes.index.get_indexer(edges["predator"])
+        edge_q = nodes.index.get_indexer(edges["prey"])
+
+        A = sp.csr_matrix(
+            (
+                np.ones(len(edges), dtype=np.float32),
+                (edge_p, edge_q)
+            ),
+            shape=(n, n)
+        )
+
+        AT = A.T.tocsr()
+
+        out_degree = np.asarray(A.sum(axis=1)).ravel()
+        in_degree = np.asarray(AT.sum(axis=1)).ravel()
+
+        common_out = A @ AT
+        common_in = AT @ A
+
+        forward_paths = A @ A
+        backward_paths = AT @ AT
+
+        graph_features = [
+            np.log1p(out_degree[predator_idx]),
+            np.log1p(in_degree[predator_idx]),
+            np.log1p(out_degree[prey_idx]),
+            np.log1p(in_degree[prey_idx]),
+
+            np.asarray(
+                common_out[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                common_in[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                forward_paths[predator_idx, prey_idx]
+            ).ravel(),
+
+            np.asarray(
+                backward_paths[predator_idx, prey_idx]
+            ).ravel()
+        ]
+
+        # Normalized common-neighbour features.
+        for matrix in [common_out, common_in]:
+
+            degree = np.asarray(matrix.diagonal()).ravel()
+
+            denominator = (
+                np.sqrt(
+                    degree[predator_idx] * degree[prey_idx]
+                ) + 1e-8
+            )
+
+            graph_features.append(
+                np.asarray(
+                    matrix[predator_idx, prey_idx]
+                ).ravel() / denominator
+            )
+
+        # Direct similar-predator evidence.
+        inv_sqrt_out_degree = 1.0 / np.sqrt(
+            out_degree + 1e-8
+        )
+
+        D_out = sp.diags(inv_sqrt_out_degree)
+
+        predator_similarity = D_out @ common_out @ D_out
+
+        predator_similarity = predator_similarity.multiply(
+            predator_similarity.sqrt()
+        )
+
+        predator_similarity.setdiag(0)
+        predator_similarity.eliminate_zeros()
+
+        predator_similarity_sum = np.asarray(
+            predator_similarity.sum(axis=1)
+        ).ravel()
+
+        similar_predator_matrix = predator_similarity @ A
+
+        predator_evidence = np.asarray(
+            similar_predator_matrix[predator_idx, prey_idx]
+        ).ravel()
+
+        predator_fraction = (
+            predator_evidence /
+            (predator_similarity_sum[predator_idx] + 1e-8)
+        )
+
+        graph_features.extend([
+            predator_evidence,
+            predator_fraction
+        ])
+
+        # Direct similar-prey evidence.
+        inv_sqrt_in_degree = 1.0 / np.sqrt(
+            in_degree + 1e-8
+        )
+
+        D_in = sp.diags(inv_sqrt_in_degree)
+
+        prey_similarity = D_in @ common_in @ D_in
+
+        prey_similarity = prey_similarity.multiply(
+            prey_similarity.sqrt()
+        )
+
+        prey_similarity.setdiag(0)
+        prey_similarity.eliminate_zeros()
+
+        prey_similarity_sum = np.asarray(
+            prey_similarity.sum(axis=1)
+        ).ravel()
+
+        similar_prey_matrix = A @ prey_similarity
+
+        prey_evidence = np.asarray(
+            similar_prey_matrix[predator_idx, prey_idx]
+        ).ravel()
+
+        prey_fraction = (
+            prey_evidence /
+            (prey_similarity_sum[prey_idx] + 1e-8)
+        )
+
+        graph_features.extend([
+            prey_evidence,
+            prey_fraction
+        ])
+
+        # Two-hop similar-predator evidence.
+        two_hop = A @ A
+
+        two_hop.setdiag(0)
+        two_hop.eliminate_zeros()
+        two_hop.data[:] = 1.0
+
+        two_hop_transpose = two_hop.T.tocsr()
+
+        two_hop_out_degree = np.asarray(
+            two_hop.sum(axis=1)
+        ).ravel()
+
+        inv_sqrt_two_hop = 1.0 / np.sqrt(
+            two_hop_out_degree + 1e-8
+        )
+
+        D_two_hop = sp.diags(inv_sqrt_two_hop)
+
+        two_hop_common = two_hop @ two_hop_transpose
+
+        two_hop_similarity = (
+            D_two_hop @ two_hop_common @ D_two_hop
+        )
+
+        two_hop_similarity = two_hop_similarity.multiply(
+            two_hop_similarity.sqrt()
+        )
+
+        two_hop_similarity.setdiag(0)
+        two_hop_similarity.eliminate_zeros()
+
+        two_hop_similarity_sum = np.asarray(
+            two_hop_similarity.sum(axis=1)
+        ).ravel()
+
+        two_hop_evidence_matrix = two_hop_similarity @ A
+
+        two_hop_evidence = np.asarray(
+            two_hop_evidence_matrix[predator_idx, prey_idx]
+        ).ravel()
+
+        two_hop_fraction = (
+            two_hop_evidence /
+            (two_hop_similarity_sum[predator_idx] + 1e-8)
+        )
+
+        graph_features.extend([
+            two_hop_evidence,
+            two_hop_fraction
+        ])
+
+        # Three-hop similar-predator evidence.
+        three_hop = forward_paths @ A
+
+        three_hop.setdiag(0)
+        three_hop.eliminate_zeros()
+        three_hop.data[:] = 1.0
+
+        three_hop_transpose = three_hop.T.tocsr()
+
+        three_hop_out_degree = np.asarray(
+            three_hop.sum(axis=1)
+        ).ravel()
+
+        inv_sqrt_three_hop = 1.0 / np.sqrt(
+            three_hop_out_degree + 1e-8
+        )
+
+        D_three_hop = sp.diags(inv_sqrt_three_hop)
+
+        three_hop_common = three_hop @ three_hop_transpose
+
+        three_hop_similarity = (
+            D_three_hop @ three_hop_common @ D_three_hop
+        )
+
+        # Exponent 2.5.
+        three_hop_similarity = three_hop_similarity.multiply(
+            three_hop_similarity
+        )
+
+        three_hop_similarity = three_hop_similarity.multiply(
+            three_hop_similarity.sqrt()
+        )
+
+        three_hop_similarity.setdiag(0)
+        three_hop_similarity.eliminate_zeros()
+
+        three_hop_similarity_sum = np.asarray(
+            three_hop_similarity.sum(axis=1)
+        ).ravel()
+
+        three_hop_evidence_matrix = three_hop_similarity @ A
+
+        three_hop_evidence = np.asarray(
+            three_hop_evidence_matrix[predator_idx, prey_idx]
+        ).ravel()
+
+        three_hop_fraction = (
+            three_hop_evidence /
+            (three_hop_similarity_sum[predator_idx] + 1e-8)
+        )
+
+        graph_features.extend([
+            three_hop_evidence,
+            three_hop_fraction
+        ])
+
+        features.extend([
+            np.asarray(f).reshape(-1, 1)
+            for f in graph_features
+        ])
+
+        return np.concatenate(
+            features,
+            axis=1
+        ).astype(np.float32)
+
+    def fit(self, train):
+
+        nodes = train["nodes"]
+        edges = train["edges"]
+
+        original_pairs = train["pairs"][
+            ["predator", "prey"]
+        ].copy()
+
+        rng = np.random.default_rng(42)
+
+        training_X = []
+        training_y = []
+
+        # A. Original supervised training examples.
+        positive = original_pairs.copy()
+        positive["label"] = 1
+
+        negative = self.generate_negatives(
+            train,
+            count=len(positive) * 15,
+            known_data=train
+        )
+
+        negative["label"] = 0
+
+        original_training = pd.concat(
+            [positive, negative],
+            ignore_index=True
+        )
+
+        training_X.append(
+            self.make_features(train, original_training)
+        )
+
+        training_y.append(
+            original_training["label"].to_numpy()
+        )
+
+        # B. Five edge-hiding augmentation rounds.
+        edge_indices = rng.permutation(len(edges))
+        folds = np.array_split(edge_indices, 10)
+
+        for fold_idx, hidden_indices in enumerate(folds):
+
+            # Keep 80% of edges visible.
+            visible_mask = np.ones(len(edges), dtype=bool)
+            visible_mask[hidden_indices] = False
+
+            visible_edges = edges.iloc[
+                np.flatnonzero(visible_mask)
+            ].copy()
+
+            hidden_edges = edges.iloc[
+                hidden_indices
+            ][["predator", "prey"]].copy()
+
+            # Build the partial graph.
+            graph_view = {
+                "nodes": nodes,
+                "edges": visible_edges,
+                "pairs": original_pairs
+            }
+
+            # Hidden edges are positive examples.
+            positive = hidden_edges.copy()
+            positive["label"] = 1
+
+            # Generate negatives using the partial graph,
+            # while blocking all known positive edges.
+            negative = self.generate_negatives(
+                graph_view,
+                count=len(positive) * 3,
+                known_data=train
+            )a
+
+            negative["label"] = 0
+
+            fold_training = pd.concat(
+                [positive, negative],
+                ignore_index=True
+            )
+
+            X_fold = self.make_features(
+                graph_view,
+                fold_training
+            )
+
+            training_X.append(X_fold)
+
+            training_y.append(
+                fold_training["label"].to_numpy()
+            )
+
+            print(
+                f"Fold {fold_idx + 1}/5: "
+                f"{len(positive)} positives, "
+                f"{len(negative)} negatives"
+            )
+
+        # C. Combine all training examples.
+        X_train = np.concatenate(
+            training_X,
+            axis=0
+        )
+
+        y_train = np.concatenate(
+            training_y,
+            axis=0
+        )
+
+        print("Final training shape:", X_train.shape)
+
+        self.model.fit(X_train, y_train)
+
+        return self
+
+    def predict(self, data):
+
+        X = self.make_features(
+            data,
+            data["pairs"]
+        )
+
+        return self.model.predict_proba(X)[:, 1]
