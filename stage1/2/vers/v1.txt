@@ -1,0 +1,70 @@
+
+class YourModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        # Convert audio into a Mel spectrogram
+        self.mel = torchaudio.transforms.MelSpectrogram(
+            sample_rate=16000,
+            n_fft=1024,
+            hop_length=256,
+            n_mels=128,
+            power=2.0
+        )
+
+        # CNN: 3 convolutional blocks
+        self.cnn = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.BatchNorm2d(16),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(16, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+
+            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Flatten(),
+
+            nn.Linear(64 * 4 * 4, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(128, 11)
+        )
+
+    def audio_to_features(self, audio):
+        # audio: (batch, 80000)
+        mel = self.mel(audio)
+        mel = torch.log(mel.clamp_min(1e-6))
+
+        # Normalize each recording
+        mean = mel.mean(dim=(1, 2), keepdim=True)
+        std = mel.std(dim=(1, 2), keepdim=True).clamp_min(1e-5)
+        mel = (mel - mean) / std
+
+        return mel.unsqueeze(1)
+
+    def forward(self, features):
+        return self.cnn(features)
+
+    def predict(self, audio):
+        self.eval()
+
+        with torch.no_grad():
+            device = next(self.parameters()).device
+            audio = audio.to(device).float().reshape(1, -1)
+
+            features = self.audio_to_features(audio)
+            logits = self(features)
+
+            probabilities = torch.sigmoid(logits)[0]
+            predictions = (probabilities >= 0.5).int()
+
+        return predictions.cpu().tolist()
